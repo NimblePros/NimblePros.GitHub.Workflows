@@ -1,0 +1,247 @@
+name: Dependabot Auto-Merge
+
+# Turns on auto-merge for Dependabot pull requests whose update is at or below a semver level
+# (patch or minor by default), so they merge once the base branch's required checks pass.
+# Bigger updates (major, by default) are left for a person, and get their own issue.
+#
+# Call it from a workflow triggered by `pull_request` (types opened, synchronize, reopened).
+# Don't use `pull_request_target`: this workflow never checks out or runs PR code, but there's
+# no reason to give a PR event the base repository's privileges.
+#
+# The caller must:
+# - grant `contents: write` and `pull-requests: write`. Runs triggered by Dependabot get a
+#   read-only token unless the caller grants these, and a reusable workflow can't raise them.
+# - turn on Settings > General > "Allow auto-merge".
+# - require at least one status check on the base branch, through a ruleset or classic branch
+#   protection. Without one, `gh pr merge --auto` merges immediately, before anything has run,
+#   so this workflow fails instead of enabling auto-merge. `require-checks: false` turns that
+#   guard off; don't, unless you accept untested merges.
+#
+# If the base branch also requires an approving review, auto-merge waits for one.
+on:
+  workflow_call:
+    inputs:
+      max-update-type:
+        description: >-
+          Largest semver update to auto-merge: patch, minor or major. A grouped PR counts as
+          its largest update.
+        required: false
+        type: string
+        default: 'minor'
+      merge-method:
+        description: 'How to merge once checks pass: squash, merge or rebase.'
+        required: false
+        type: string
+        default: 'squash'
+      exclude-dependencies:
+        description: >-
+          Comma-separated dependency names never to auto-merge (case-insensitive). A PR that
+          updates any of them is skipped.
+        required: false
+        type: string
+        default: ''
+      require-checks:
+        description: >-
+          Fail instead of enabling auto-merge when the base branch has no required status
+          checks. Turning this off lets PRs merge without any checks running. Unsafe.
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    # The caller must grant at least these. A caller that grants less fails at startup with a
+    # clear error.
+    permissions:
+      contents: write
+      pull-requests: write
+
+    # Only PRs opened by Dependabot, on events Dependabot itself caused. A person pushing to a
+    # Dependabot branch doesn't enable auto-merge. In a reusable workflow, `github.event` is the
+    # caller's event.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.actor == 'dependabot[bot]'
+
+    concurrency:
+      group: dependabot-automerge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+
+    steps:
+      - name: Check the inputs
+        env:
+          MAX_UPDATE_TYPE: ${{ inputs.max-update-type }}
+          MERGE_METHOD: ${{ inputs.merge-method }}
+        run: |
+          set -euo pipefail
+          case "$MAX_UPDATE_TYPE" in
+            patch|minor|major) ;;
+            *) echo "::error::max-update-type must be patch, minor or major, not '$MAX_UPDATE_TYPE'."; exit 1 ;;
+          esac
+          case "$MERGE_METHOD" in
+            squash|merge|rebase) ;;
+            *) echo "::error::merge-method must be squash, merge or rebase, not '$MERGE_METHOD'."; exit 1 ;;
+          esac
+
+      # Also verifies that the PR and its commit really come from Dependabot.
+      - name: Read the Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ github.token }}
+
+      # Every value from the PR goes through env, never into the script text, so a crafted
+      # dependency name can't inject shell commands.
+      - name: Decide whether to auto-merge
+        id: decide
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+          MAX_UPDATE_TYPE: ${{ inputs.max-update-type }}
+          EXCLUDE_DEPENDENCIES: ${{ inputs.exclude-dependencies }}
+        run: |
+          set -euo pipefail
+
+          rank() {
+            case "$1" in
+              version-update:semver-patch|patch) echo 1 ;;
+              version-update:semver-minor|minor) echo 2 ;;
+              version-update:semver-major|major) echo 3 ;;
+              *) echo 0 ;;
+            esac
+          }
+          trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+
+          eligible=true
+          reason=""
+          update_rank=$(rank "$UPDATE_TYPE")
+          max_rank=$(rank "$MAX_UPDATE_TYPE")
+
+          if [ "$update_rank" -eq 0 ]; then
+            eligible=false
+            reason="the update type is unknown ('${UPDATE_TYPE}'), so it isn't treated as safe"
+          elif [ "$update_rank" -gt "$max_rank" ]; then
+            eligible=false
+            reason="it is a ${UPDATE_TYPE#version-update:semver-} update, above the ${MAX_UPDATE_TYPE} limit"
+          else
+            IFS=',' read -r -a excluded <<< "$EXCLUDE_DEPENDENCIES"
+            IFS=',' read -r -a names <<< "$DEPENDENCY_NAMES"
+            for name in "${names[@]}"; do
+              name=$(trim "$name")
+              for ex in "${excluded[@]}"; do
+                ex=$(trim "$ex")
+                if [ -n "$ex" ] && [ "${name,,}" = "${ex,,}" ]; then
+                  eligible=false
+                  reason="it updates ${name}, which is in exclude-dependencies"
+                  break 2
+                fi
+              done
+            done
+          fi
+
+          {
+            echo "### Dependabot auto-merge"
+            echo
+            echo "- Dependencies: \`${DEPENDENCY_NAMES}\`"
+            echo "- Update type: \`${UPDATE_TYPE:-unknown}\` (limit: \`${MAX_UPDATE_TYPE}\`)"
+            if [ "$eligible" = true ]; then
+              echo "- Decision: enable auto-merge"
+            else
+              echo "- Decision: skipped, because ${reason}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$eligible" = true ]; then
+            echo "Eligible for auto-merge."
+          else
+            echo "::notice::Not auto-merging: ${reason}."
+          fi
+          echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
+
+      # For example, the PR was rebased and now contains a bigger update than before.
+      - name: Turn off auto-merge if it was on
+        if: steps.decide.outputs.eligible != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          enabled=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [ "$enabled" = true ]; then
+            gh pr merge --disable-auto "$PR_URL"
+            echo "- Turned off auto-merge, which an earlier run had turned on." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Check that the base branch requires status checks
+        if: steps.decide.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          REQUIRE_CHECKS: ${{ inputs.require-checks }}
+        run: |
+          set -euo pipefail
+
+          if [ "$REQUIRE_CHECKS" != true ]; then
+            echo "::warning::require-checks is off, so this PR may merge without any checks running."
+            echo "- Required-checks guard: **off** (require-checks: false)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Rulesets (repository and organization) that apply to the base branch.
+          if ! ruleset_counts=$(gh api --paginate "repos/$REPO/rules/branches/$BASE_REF" \
+              --jq '[.[] | select(.type == "required_status_checks") | (.parameters.required_status_checks // []) | length] | add // 0'); then
+            echo "::error::Couldn't read the rulesets for '$BASE_REF'."
+            exit 1
+          fi
+          ruleset_checks=$(echo "$ruleset_counts" | awk '{ s += $1 } END { print s + 0 }')
+
+          # Classic branch protection.
+          if ! classic_checks=$(gh api "repos/$REPO/branches/$BASE_REF" \
+              --jq '.protection.required_status_checks // {}
+                    | if (.enforcement_level // "off") == "off" then 0
+                      else ((.contexts // []) + ((.checks // []) | map(.context)) | unique | length) end'); then
+            echo "::error::Couldn't read the branch protection for '$BASE_REF'."
+            exit 1
+          fi
+
+          total=$((ruleset_checks + classic_checks))
+          if [ "$total" -eq 0 ]; then
+            echo "::error::'$BASE_REF' has no required status checks, so auto-merge would merge this PR immediately, before anything has run. Add a ruleset or branch protection rule for '$BASE_REF' that requires your build and test checks, then re-run this job."
+            echo "- Required-checks guard: **failed**, '$BASE_REF' has no required status checks" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "- Required-checks guard: passed (${ruleset_checks} from rulesets, ${classic_checks} from branch protection)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Turn on auto-merge
+        if: steps.decide.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          MERGE_METHOD: ${{ inputs.merge-method }}
+        run: |
+          set -euo pipefail
+
+          setting_hint="Turn on Settings > General > Pull Requests > \"Allow auto-merge\" for this repository, then re-run this job."
+          allow=$(gh api "repos/$REPO" --jq 'if has("allow_auto_merge") then (.allow_auto_merge | tostring) else "unknown" end')
+          if [ "$allow" = false ]; then
+            echo "::error::Auto-merge is turned off for this repository. $setting_hint"
+            exit 1
+          fi
+
+          if ! output=$(gh pr merge --auto "--$MERGE_METHOD" "$PR_URL" 2>&1); then
+            echo "$output"
+            if grep -qi "auto.\?merge" <<< "$output"; then
+              echo "::error::Couldn't turn on auto-merge. $setting_hint"
+            else
+              echo "::error::Couldn't turn on auto-merge for $PR_URL."
+            fi
+            exit 1
+          fi
+          echo "$output"
+          echo "- Auto-merge: on (${MERGE_METHOD})" >> "$GITHUB_STEP_SUMMARY"
