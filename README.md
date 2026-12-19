@@ -117,8 +117,9 @@ Turns on auto-merge for Dependabot pull requests whose update is small enough, s
 
 How it works:
 
-- It only acts on PRs opened by `dependabot[bot]`, on events Dependabot caused. If someone else pushes to a Dependabot branch, the job is skipped. [`dependabot/fetch-metadata`](https://github.com/dependabot/fetch-metadata) also verifies the PR and commit really came from Dependabot.
-- A grouped PR counts as its largest update. An update whose type Dependabot doesn't report is skipped.
+- It only acts on PRs opened by `dependabot[bot]`. [`dependabot/fetch-metadata`](https://github.com/dependabot/fetch-metadata) also verifies the PR and commit really came from Dependabot. Other PRs are skipped, with the reason in the job summary.
+- If someone other than Dependabot pushes to a Dependabot PR, auto-merge is turned off, so their change isn't merged without review. It's turned back on the next time Dependabot updates the PR (for example, after an `@dependabot rebase` comment).
+- A grouped PR counts as its largest update, so with `max-update-type: patch`, a group that contains a minor update is skipped. A PR is also skipped if Dependabot can't tell the update type of any dependency in it.
 - If a PR is above the limit or updates an excluded dependency, the job is skipped, with the reason in the job summary. If auto-merge was turned on by an earlier run (for example, before the PR was rebased onto a bigger update), it's turned off again.
 - **It fails when the base branch has no required status checks.** Without them, auto-merge merges a PR immediately, before your build or tests run. It looks for required checks in both rulesets and classic branch protection.
 - It fails with instructions if the repository's "Allow auto-merge" setting is off.
@@ -128,6 +129,8 @@ Before you add it:
 - Require your build and test checks on the base branch, using a ruleset or a branch protection rule.
 - Turn on **Settings > General > Pull Requests > Allow auto-merge**.
 - If the base branch requires an approving review, auto-merge waits until someone approves.
+- Don't add GitHub Actions to the bypass list of the ruleset that requires your checks, or auto-merged PRs can skip them.
+- Merges made by auto-merge are attributed to `GITHUB_TOKEN`, so they don't start your `on: push` workflows for the base branch (for example, a deploy). If you rely on those, trigger them another way, such as on a schedule or with `workflow_dispatch`.
 
 Inputs:
 
@@ -136,7 +139,7 @@ Inputs:
 - **exclude-dependencies** (optional): Comma-separated dependency names never to auto-merge (case-insensitive).
 - **require-checks** (optional, default `true`): Fail when the base branch has no required status checks. Setting it to `false` lets PRs merge without any checks running. Don't, unless you accept that.
 
-Add a caller workflow. Use the `pull_request` trigger, not `pull_request_target`, and grant both write permissions: runs triggered by Dependabot get a read-only token unless you do.
+Add a caller workflow. Use the `pull_request` trigger, not `pull_request_target` (the workflow fails on any other trigger), and grant both write permissions: runs triggered by Dependabot get a read-only token unless you do. The `if:` skips the job for PRs that Dependabot didn't open. Check the PR's author, not `github.actor`, so a run caused by someone else pushing to a Dependabot PR still reaches the workflow and turns auto-merge off.
 
 ```yaml
 name: Dependabot Auto-Merge
@@ -151,7 +154,7 @@ permissions:
 
 jobs:
   automerge:
-    if: github.actor == 'dependabot[bot]'
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     uses: NimblePros/NimblePros.GitHub.Workflows/.github/workflows/dependabot-automerge.yml@v1
     with:
       max-update-type: minor

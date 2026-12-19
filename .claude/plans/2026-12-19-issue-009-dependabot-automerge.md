@@ -16,15 +16,18 @@ required status checks.
   the actor of the triggering event (`github.actor`) must both be `dependabot[bot]`. A person
   pushing to a Dependabot branch therefore doesn't enable auto-merge. `dependabot/fetch-metadata`
   also verifies the commit signature (its default).
-- Anything else (another author, or another event) is filtered by a job-level `if:`, so the job
-  shows as skipped rather than failing. (Changed from the first draft, which wrote a summary
-  note: a skipped job is clearer and runs no steps for non-Dependabot PRs.) The caller doesn't
-  need its own `if:`; the README example still shows one so the run is skipped earlier.
+- A first step decides the mode: a Dependabot PR on an event Dependabot caused is evaluated; a
+  Dependabot PR changed by someone else turns auto-merge off; any other PR is skipped with the
+  reason in the job summary; a trigger other than `pull_request` fails visibly. (Revised after
+  review: an earlier job-level `if:` left auto-merge on after a human pushed to the branch, and
+  wrote no skip reason.) The README caller filters on the PR author, not `github.actor`.
 - **Grouped PRs:** `fetch-metadata`'s `update-type` is the highest change in the PR, so a group
   with any major update counts as major. Exclusions apply if any name in `dependency-names` is
   excluded.
-- **Unknown update type** (empty `update-type`, for example some security updates): treated as
-  above the limit, so it's skipped.
+- **Unknown update type**: skipped. That covers an empty `update-type`, and a grouped PR where
+  any entry in `updated-dependencies-json` has no `updateType` (`update-type` only reports the
+  largest *known* type). Empty metadata (fetch-metadata couldn't verify the PR) is reported as
+  such.
 - **Above the limit or excluded:** skip, and if auto-merge was enabled earlier (for example the
   PR was rebased and now contains a bigger update), turn it off again.
 - **Required checks** are found in two places, using only the caller's token:
@@ -77,7 +80,8 @@ No test projects exist in this repo (YAML only).
       input validation, required checks (ruleset only, classic only, both, neither, classic with
       enforcement `off`, empty lists), `require-checks: false`, auto-merge disabled, merge
       command arguments per method, and disabling auto-merge on an ineligible PR.
-      Result: 51/51 pass. The harness (Python + a fake `gh` that serves JSON fixtures through
+      Result after review fixes: 67/67 pass (adds trigger modes, per-dependency unknown types,
+      branch-name encoding, single-line notices, and error-hint matching). The harness (Python + a fake `gh` that serves JSON fixtures through
       real `jq`) lives outside the repo, as in #6. The job-level `if:` can't be run locally;
       it's covered by review and the end-to-end check after merge.
       `actionlint` also reports two existing style findings in `dotnet-format.yml` and
@@ -85,9 +89,21 @@ No test projects exist in this repo (YAML only).
 
 ## Phase 4: Review
 
-- [ ] Independent review of the full change set by a separate agent with fresh context.
-- [ ] Address all significant findings, or record why one is skipped.
+- [x] Independent review of the full change set by a separate agent with fresh context.
+      No blockers; 4 should-fix, 7 nits.
+- [x] Address all significant findings, or record why one is skipped.
+  - Fixed: auto-merge left on after a non-Dependabot push (now turned off); grouped PRs with an
+    unknown per-dependency type (now skipped); no skip reason for non-Dependabot PRs and silent
+    skip on a wrong trigger (now a summary line / a visible error); README note that
+    auto-merged commits don't start `push` workflows.
+  - Fixed nits: clearer reason when metadata can't be verified; reason kept to one line;
+    base branch URL-encoded (slashes kept); error text says required workflows and code
+    scanning rules don't count; setting hint only for "not allowed/disabled" errors; README
+    notes on `max-update-type: patch` with grouped PRs and on ruleset bypass lists.
+  - Not changed: counting org "required workflows" rules as required checks. The guard fails
+    closed in that case, which is safe; the error message now explains it.
+  - Not changed: step indentation, which already varies across the repo's workflows.
 
 ## Phase 5: Final verification
 
-- [ ] Re-run `actionlint` and the local script tests after the last change.
+- [x] Re-run `actionlint` and the local script tests after the last change (clean; 67/67).

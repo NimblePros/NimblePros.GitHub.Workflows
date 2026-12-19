@@ -17,7 +17,9 @@ name: Dependabot Auto-Merge
 #   so this workflow fails instead of enabling auto-merge. `require-checks: false` turns that
 #   guard off; don't, unless you accept untested merges.
 #
-# If the base branch also requires an approving review, auto-merge waits for one.
+# If the base branch also requires an approving review, auto-merge waits for one. Merges made
+# by auto-merge are attributed to GITHUB_TOKEN, so they don't start the caller's `push`
+# workflows on the base branch.
 on:
   workflow_call:
     inputs:
@@ -59,14 +61,6 @@ jobs:
       contents: write
       pull-requests: write
 
-    # Only PRs opened by Dependabot, on events Dependabot itself caused. A person pushing to a
-    # Dependabot branch doesn't enable auto-merge. In a reusable workflow, `github.event` is the
-    # caller's event.
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.actor == 'dependabot[bot]'
-
     concurrency:
       group: dependabot-automerge-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -87,9 +81,42 @@ jobs:
             *) echo "::error::merge-method must be squash, merge or rebase, not '$MERGE_METHOD'."; exit 1 ;;
           esac
 
+      # In a reusable workflow, `github.event` is the caller's event. Decides between:
+      # - evaluate: a Dependabot PR, on an event Dependabot caused.
+      # - disable: a Dependabot PR that someone else changed (for example, pushed a commit). Their
+      #   change isn't Dependabot's, so turn auto-merge off until Dependabot updates the PR again.
+      # - skip: not a Dependabot PR.
+      - name: Check who triggered the run
+        id: trigger
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "::error::Call this workflow from a workflow triggered by pull_request, not '$EVENT_NAME'."
+            exit 1
+          fi
+          {
+            echo "### Dependabot auto-merge"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PR_AUTHOR" != 'dependabot[bot]' ]; then
+            mode=skip
+            echo "- Skipped: this PR was opened by ${PR_AUTHOR}, not Dependabot." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$ACTOR" != 'dependabot[bot]' ]; then
+            mode=disable
+            echo "- ${ACTOR}, not Dependabot, triggered this run, so the PR won't be auto-merged until Dependabot updates it again." >> "$GITHUB_STEP_SUMMARY"
+          else
+            mode=evaluate
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
       # Also verifies that the PR and its commit really come from Dependabot.
       - name: Read the Dependabot metadata
         id: metadata
+        if: steps.trigger.outputs.mode == 'evaluate'
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ github.token }}
@@ -98,9 +125,11 @@ jobs:
       # dependency name can't inject shell commands.
       - name: Decide whether to auto-merge
         id: decide
+        if: steps.trigger.outputs.mode == 'evaluate'
         env:
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
           DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+          UPDATED_DEPENDENCIES_JSON: ${{ steps.metadata.outputs.updated-dependencies-json }}
           MAX_UPDATE_TYPE: ${{ inputs.max-update-type }}
           EXCLUDE_DEPENDENCIES: ${{ inputs.exclude-dependencies }}
         run: |
@@ -121,12 +150,20 @@ jobs:
           update_rank=$(rank "$UPDATE_TYPE")
           max_rank=$(rank "$MAX_UPDATE_TYPE")
 
-          if [ "$update_rank" -eq 0 ]; then
+          if [ -z "$DEPENDENCY_NAMES" ]; then
+            eligible=false
+            reason="Dependabot's metadata couldn't be read or verified (see the log of the metadata step)"
+          elif [ "$update_rank" -eq 0 ]; then
             eligible=false
             reason="the update type is unknown ('${UPDATE_TYPE}'), so it isn't treated as safe"
           elif [ "$update_rank" -gt "$max_rank" ]; then
             eligible=false
             reason="it is a ${UPDATE_TYPE#version-update:semver-} update, above the ${MAX_UPDATE_TYPE} limit"
+          elif ! jq -e 'all(.[]; (.updateType // "") != "")' >/dev/null 2>&1 <<< "${UPDATED_DEPENDENCIES_JSON:-[]}"; then
+            # update-type is the largest known type, so a grouped PR can hide an update whose
+            # type Dependabot couldn't work out.
+            eligible=false
+            reason="the update type of at least one dependency in it is unknown, so it isn't treated as safe"
           else
             IFS=',' read -r -a excluded <<< "$EXCLUDE_DEPENDENCIES"
             IFS=',' read -r -a names <<< "$DEPENDENCY_NAMES"
@@ -142,11 +179,11 @@ jobs:
               done
             done
           fi
+          # Keep the reason on one line, so it can't start another workflow command.
+          reason=${reason//[$'\r\n']/ }
 
           {
-            echo "### Dependabot auto-merge"
-            echo
-            echo "- Dependencies: \`${DEPENDENCY_NAMES}\`"
+            echo "- Dependencies: \`${DEPENDENCY_NAMES//[$'\r\n']/ }\`"
             echo "- Update type: \`${UPDATE_TYPE:-unknown}\` (limit: \`${MAX_UPDATE_TYPE}\`)"
             if [ "$eligible" = true ]; then
               echo "- Decision: enable auto-merge"
@@ -162,9 +199,12 @@ jobs:
           fi
           echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
 
-      # For example, the PR was rebased and now contains a bigger update than before.
+      # For example, the PR was rebased and now contains a bigger update, or someone else pushed
+      # to it after an earlier run turned auto-merge on.
       - name: Turn off auto-merge if it was on
-        if: steps.decide.outputs.eligible != 'true'
+        if: >-
+          steps.trigger.outputs.mode == 'disable' ||
+          (steps.trigger.outputs.mode == 'evaluate' && steps.decide.outputs.eligible != 'true')
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -177,7 +217,7 @@ jobs:
           fi
 
       - name: Check that the base branch requires status checks
-        if: steps.decide.outputs.eligible == 'true'
+        if: steps.trigger.outputs.mode == 'evaluate' && steps.decide.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -192,8 +232,12 @@ jobs:
             exit 0
           fi
 
-          # Rulesets (repository and organization) that apply to the base branch.
-          if ! ruleset_counts=$(gh api --paginate "repos/$REPO/rules/branches/$BASE_REF" \
+          # Encode characters such as # and ? that would break the URL, but keep slashes.
+          branch=$(jq -rn --arg b "$BASE_REF" '$b | @uri | gsub("%2F"; "/")')
+
+          # Rulesets (repository and organization) that apply to the base branch. --paginate runs
+          # the filter once per page, so add up the per-page counts.
+          if ! ruleset_counts=$(gh api --paginate "repos/$REPO/rules/branches/$branch" \
               --jq '[.[] | select(.type == "required_status_checks") | (.parameters.required_status_checks // []) | length] | add // 0'); then
             echo "::error::Couldn't read the rulesets for '$BASE_REF'."
             exit 1
@@ -201,7 +245,7 @@ jobs:
           ruleset_checks=$(echo "$ruleset_counts" | awk '{ s += $1 } END { print s + 0 }')
 
           # Classic branch protection.
-          if ! classic_checks=$(gh api "repos/$REPO/branches/$BASE_REF" \
+          if ! classic_checks=$(gh api "repos/$REPO/branches/$branch" \
               --jq '.protection.required_status_checks // {}
                     | if (.enforcement_level // "off") == "off" then 0
                       else ((.contexts // []) + ((.checks // []) | map(.context)) | unique | length) end'); then
@@ -211,14 +255,14 @@ jobs:
 
           total=$((ruleset_checks + classic_checks))
           if [ "$total" -eq 0 ]; then
-            echo "::error::'$BASE_REF' has no required status checks, so auto-merge would merge this PR immediately, before anything has run. Add a ruleset or branch protection rule for '$BASE_REF' that requires your build and test checks, then re-run this job."
+            echo "::error::'$BASE_REF' has no required status checks, so auto-merge would merge this PR immediately, before anything has run. Add a ruleset or branch protection rule for '$BASE_REF' that requires your build and test checks, then re-run this job. (Only 'Require status checks to pass' counts; required workflows and code scanning rules don't.)"
             echo "- Required-checks guard: **failed**, '$BASE_REF' has no required status checks" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           echo "- Required-checks guard: passed (${ruleset_checks} from rulesets, ${classic_checks} from branch protection)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Turn on auto-merge
-        if: steps.decide.outputs.eligible == 'true'
+        if: steps.trigger.outputs.mode == 'evaluate' && steps.decide.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -236,10 +280,10 @@ jobs:
 
           if ! output=$(gh pr merge --auto "--$MERGE_METHOD" "$PR_URL" 2>&1); then
             echo "$output"
-            if grep -qi "auto.\?merge" <<< "$output"; then
+            if grep -qiE "auto.?merge.*(not allowed|disabled|not enabled)" <<< "$output"; then
               echo "::error::Couldn't turn on auto-merge. $setting_hint"
             else
-              echo "::error::Couldn't turn on auto-merge for $PR_URL."
+              echo "::error::Couldn't turn on auto-merge for $PR_URL. See the error above."
             fi
             exit 1
           fi
