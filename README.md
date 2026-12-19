@@ -34,6 +34,7 @@ updates:
 In this section, we'll mention workflows and any details required for using them.
 
 - [Comment on Pull Request](#comment-on-pull-request)
+- [Dependabot Auto-Merge](#dependabot-auto-merge)
 - [dotnet format](#dotnet-format)
 - [Publish to NuGet](#publish-to-nuget)
 - [.NET Test Coverage](#net-test-coverage)
@@ -104,6 +105,81 @@ jobs:
     with:
       code-coverage-artifact-name: code-coverage-results
       code-coverage-artifact-path: code-coverage-results.md
+```
+
+---
+
+### Dependabot Auto-Merge
+
+- [Dependabot Auto-Merge workflow](https://github.com/NimblePros/NimblePros.GitHub.Workflows/blob/main/.github/workflows/dependabot-automerge.yml)
+
+Turns on auto-merge for Dependabot pull requests whose update is small enough, so routine patch and minor updates merge on their own once your required checks pass. Bigger updates, major ones by default, are left open for a person, and each should get its own issue.
+
+How it works:
+
+- It only acts on PRs opened by `dependabot[bot]`. [`dependabot/fetch-metadata`](https://github.com/dependabot/fetch-metadata) also verifies the PR and commit really came from Dependabot. Other PRs are skipped, with the reason in the job summary.
+- If someone other than Dependabot pushes to a Dependabot PR, auto-merge is turned off, so their change isn't merged without review. It's turned back on the next time Dependabot updates the PR (for example, after an `@dependabot rebase` comment).
+- A grouped PR counts as its largest update, so with `max-update-type: patch`, a group that contains a minor update is skipped. A PR is also skipped if Dependabot can't tell the update type of any dependency in it.
+- If a PR is above the limit or updates an excluded dependency, the job is skipped, with the reason in the job summary. If auto-merge was turned on by an earlier run (for example, before the PR was rebased onto a bigger update), it's turned off again.
+- **It fails when the base branch has no required status checks.** Without them, auto-merge merges a PR immediately, before your build or tests run. It looks for required checks in both rulesets and classic branch protection.
+- It fails with instructions if the repository's "Allow auto-merge" setting is off.
+
+Before you add it:
+
+- Require your build and test checks on the base branch, using a ruleset or a branch protection rule.
+- Turn on **Settings > General > Pull Requests > Allow auto-merge**.
+- If the base branch requires an approving review, auto-merge waits until someone approves.
+- Don't add GitHub Actions to the bypass list of the ruleset that requires your checks, or auto-merged PRs can skip them.
+- Merges made by auto-merge are attributed to `GITHUB_TOKEN`, so they don't start your `on: push` workflows for the base branch (for example, a deploy). If you rely on those, trigger them another way, such as on a schedule or with `workflow_dispatch`.
+
+Inputs:
+
+- **max-update-type** (optional, default `minor`): Largest update to auto-merge: `patch`, `minor` or `major`.
+- **merge-method** (optional, default `squash`): `squash`, `merge` or `rebase`.
+- **exclude-dependencies** (optional): Comma-separated dependency names never to auto-merge (case-insensitive).
+- **require-checks** (optional, default `true`): Fail when the base branch has no required status checks. Setting it to `false` lets PRs merge without any checks running. Don't, unless you accept that.
+
+Add a caller workflow. Use the `pull_request` trigger, not `pull_request_target` (the workflow fails on any other trigger), and grant both write permissions: runs triggered by Dependabot get a read-only token unless you do. The `if:` skips the job for PRs that Dependabot didn't open. Check the PR's author, not `github.actor`, so a run caused by someone else pushing to a Dependabot PR still reaches the workflow and turns auto-merge off.
+
+```yaml
+name: Dependabot Auto-Merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    uses: NimblePros/NimblePros.GitHub.Workflows/.github/workflows/dependabot-automerge.yml@v1
+    with:
+      max-update-type: minor
+```
+
+A `.github/dependabot.yml` that fits: patch and minor updates arrive grouped in one PR per ecosystem, and each major update gets its own PR. Change the `package-ecosystem` entries to match your repository.
+
+```yaml
+version: 2
+updates:
+  - package-ecosystem: "nuget"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      nuget-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions-minor-and-patch:
+        update-types: ["minor", "patch"]
 ```
 
 ---
