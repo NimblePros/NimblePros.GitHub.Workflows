@@ -106,7 +106,7 @@ jobs:
 
     - name: Add Coverage PR Comment
       if: steps.pr.outputs.verified == 'true'
-      uses: marocchino/sticky-pull-request-comment@v3
+      uses: marocchino/sticky-pull-request-comment@v4
       with:
         number: ${{ steps.pr.outputs.number }}
         recreate: true
